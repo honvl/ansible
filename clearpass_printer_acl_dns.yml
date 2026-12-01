@@ -59,6 +59,41 @@
             msg: "{{ (clearpass_result.stdout | default('{}', true) | from_json).error | default('Script failed; check the execution environment Python runtime.') }}"
           when: clearpass_result.rc != 0
 
+        - name: Email the verified London printer ACL update
+          vars:
+            clearpass_update: "{{ clearpass_result.stdout | from_json }}"
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - -c
+              - |
+                import smtplib
+                import sys
+                from email.message import EmailMessage
+                from email.utils import formatdate, make_msgid
+
+                message = EmailMessage()
+                message['From'] = 'networking@davispolk.com'
+                message['To'] = 'networking@davispolk.com, andy.coomber@davispolk.com'
+                message['Subject'] = 'ClearPass London printer ACL updated'
+                message['Date'] = formatdate()
+                message['Message-ID'] = make_msgid(domain='davispolk.com')
+                message.set_content(sys.stdin.read())
+
+                with smtplib.SMTP('outlook.dpw.com', 25, timeout=20) as smtp:
+                    smtp.ehlo_or_helo_if_needed()
+                    if smtp.has_extn('starttls'):
+                        smtp.starttls()
+                    refused = smtp.send_message(message)
+                    if refused:
+                        raise SystemExit('SMTP relay refused: ' + ', '.join(refused))
+            stdin: |
+              ClearPass updated and verified the London printer ACL in {{ clearpass_update.profile }}.
+
+              {{ clearpass_update.diff | default('ClearPass verified a forced rewrite with the same ACL rules.', true) }}
+          when: clearpass_result is changed
+          changed_when: false
+
       always:
         - name: Check whether an original profile backup was written
           ansible.builtin.stat:

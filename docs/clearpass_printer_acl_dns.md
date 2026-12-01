@@ -124,6 +124,16 @@ calls the ClearPass HTTPS API. No SSH connection or custom injector is needed.
 It uses `ansible_playbook_python`, the job's existing interpreter, so no EE rebuild
 is required.
 
+This job uses the **Default execution environment** image
+`registry.redhat.io/ansible-automation-platform-26/ee-supported-rhel9:latest`.
+One published build of this tag includes `ansible.netcommon`, `ansible.utils`,
+`cisco.ios`, and `cisco.nxos` among its bundled collections.
+[March 2026 collection inventory](https://www.my-it-brain.de/wordpress/welche-ansible-core-version-und-welche-collections-sind-in-welchem-ansible-execution-environment-enthalten/)
+
+For the exact inventory of the image that AAP runs, use `ansible-doc -t module -l`
+and `ansible-galaxy collection list` inside that build. The notification uses
+`ansible.builtin.command` and Python's `smtplib`.
+
 Preview extra variables:
 
 ```yaml
@@ -158,6 +168,15 @@ When a PATCH is attempted, the complete original profile is retained in the
 Restrict artifact access as appropriate for profile contents. The temporary
 backup inside the EE is removed at the end. Standalone runs retain the specified
 backup file. The script's JSON output contains the resolved addresses and ACL diff.
+
+After an applied write passes ClearPass read-back verification, the playbook
+emails `networking@davispolk.com` and `andy.coomber@davispolk.com` with the ACL
+diff. This includes verified forced rewrites, which can have an empty rule diff.
+Preview, check mode, inspection, unchanged scheduled runs, and failed or
+unverified updates skip mail. The sender is `networking@davispolk.com`, using the
+same `outlook.dpw.com:25` relay as `iosfreeinterfaces.yml`. The EE needs SMTP
+access to that relay. A mail error fails the job after the ACL has been written
+and verified, and the original profile is still retained in the job artifacts.
 
 This job updates the ClearPass profile; it does not trigger CoA or bounce printer
 sessions. Validate the switch's dACL caching and reauthentication behavior before
