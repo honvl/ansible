@@ -170,8 +170,9 @@ backup inside the EE is removed at the end. Standalone runs retain the specified
 backup file. The script's JSON output contains the resolved addresses and ACL diff.
 
 After an applied write passes ClearPass read-back verification, the playbook
-emails `networking@davispolk.com` and `andy.coomber@davispolk.com` with the ACL
-diff. This includes verified forced rewrites, which can have an empty rule diff.
+emails `networking@davispolk.com`, `andy.coomber@davispolk.com`, and
+`trevor.turner@davispolk.com` with the ACL diff. This includes verified forced
+rewrites, which can have an empty rule diff.
 Preview, check mode, inspection, unchanged scheduled runs, and failed or
 unverified updates skip mail. The sender is `networking@davispolk.com`, using the
 same `outlook.dpw.com:25` relay as `iosfreeinterfaces.yml`. The EE needs SMTP

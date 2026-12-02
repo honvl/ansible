@@ -74,7 +74,8 @@
 
                 message = EmailMessage()
                 message['From'] = 'networking@davispolk.com'
-                message['To'] = 'networking@davispolk.com, andy.coomber@davispolk.com'
+                message['To'] = ('networking@davispolk.com, andy.coomber@davispolk.com, '
+                                 'trevor.turner@davispolk.com')
                 message['Subject'] = 'ClearPass London printer ACL updated'
                 message['Date'] = formatdate()
                 message['Message-ID'] = make_msgid(domain='davispolk.com')
