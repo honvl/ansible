@@ -8,6 +8,8 @@
 #   clearpass_printer_ports:
 #     - {switch: sw0-ln-fl0, interface: Fi6/0/33, mac: dcc2.c976.88a4}
 # clearpass_reauth_only=true skips DNS and the ACL write and only reauthenticates.
+# With printer ports, the job's Network credential is the switches' login, so the
+# ClearPass API client comes from a custom credential (CLEARPASS_CLIENT_ID/SECRET).
 - name: Refresh ClearPass printer-cloud HTTPS rules from DNS
   hosts: localhost
   connection: local
@@ -18,6 +20,8 @@
     clearpass_reauth_only_mode: "{{ clearpass_reauth_only | default(false) | bool }}"
     clearpass_writing: "{{ (clearpass_apply | default(false) | bool) and not ansible_check_mode }}"
     clearpass_switch_domain: ad.dpw.com
+    # Without printer ports the Network credential may still be the ClearPass API client.
+    clearpass_net_is_clearpass: "{{ clearpass_ports | length == 0 }}"
 
   tasks:
     - name: Require a ClearPass publisher URL
@@ -39,6 +43,23 @@
       loop: "{{ clearpass_ports if clearpass_ports is sequence and clearpass_ports is not string else [clearpass_ports] }}"
       loop_control:
         label: "{{ item.switch | default('?') }} {{ item.interface | default('?') }}"
+
+    - name: Require a ClearPass API credential separate from the switch login
+      ansible.builtin.assert:
+        that: >-
+          (clearpass_access_token | default(lookup('env', 'CLEARPASS_ACCESS_TOKEN'), true)
+           or clearpass_client_id | default(lookup('env', 'CLEARPASS_CLIENT_ID'), true)) | length > 0
+        fail_msg: >-
+          With clearpass_printer_ports, the job's Network credential is the switches' login.
+          Attach the ClearPass API client as its own custom credential (CLEARPASS_CLIENT_ID
+          and CLEARPASS_CLIENT_SECRET); see docs/clearpass_printer_acl_dns.md.
+      when: not clearpass_net_is_clearpass
+
+    - name: Require the switches' Network credential
+      ansible.builtin.assert:
+        that: lookup('env', 'ANSIBLE_NET_USERNAME') | length > 0
+        fail_msg: Attach the switches' Network credential to log in to the printers' switches.
+      when: not clearpass_net_is_clearpass
 
     - name: Require printer ports for a reauthentication-only run
       ansible.builtin.assert:
@@ -69,12 +90,13 @@
                  + (['--insecure'] if clearpass_insecure | default(false) | bool else []) }}
           environment:
             CLEARPASS_ACCESS_TOKEN: "{{ clearpass_access_token | default(lookup('env', 'CLEARPASS_ACCESS_TOKEN'), true) }}"
+            # The Network credential counts as the ClearPass client only when it is not the switch login.
             CLEARPASS_CLIENT_ID: >-
               {{ clearpass_client_id | default(lookup('env', 'CLEARPASS_CLIENT_ID'), true)
-                 | default(lookup('env', 'ANSIBLE_NET_USERNAME'), true) }}
+                 | default(lookup('env', 'ANSIBLE_NET_USERNAME') if clearpass_net_is_clearpass else '', true) }}
             CLEARPASS_CLIENT_SECRET: >-
               {{ clearpass_client_secret | default(lookup('env', 'CLEARPASS_CLIENT_SECRET'), true)
-                 | default(lookup('env', 'ANSIBLE_NET_PASSWORD'), true) }}
+                 | default(lookup('env', 'ANSIBLE_NET_PASSWORD') if clearpass_net_is_clearpass else '', true) }}
           register: clearpass_result
           check_mode: false
           no_log: true
@@ -122,11 +144,17 @@
                            else item ~ ('.' ~ clearpass_switch_domain if clearpass_switch_domain and '.' not in item else ''), true) }}
             ansible_connection: ansible.netcommon.network_cli
             ansible_network_os: cisco.ios.ios
+            # Login from the job's Network credential, as AAP injects it.
+            ansible_user: "{{ lookup('env', 'ANSIBLE_NET_USERNAME') or omit }}"
+            ansible_password: "{{ lookup('env', 'ANSIBLE_NET_PASSWORD') or omit }}"
+            ansible_private_key_file: "{{ lookup('env', 'ANSIBLE_NET_SSH_KEYFILE') or omit }}"
             ansible_become: true
             ansible_become_method: ansible.netcommon.enable
+            ansible_become_password: "{{ lookup('env', 'ANSIBLE_NET_AUTH_PASS') or omit }}"
           loop: "{{ clearpass_ports | map(attribute='switch') | unique | list }}"
           when: clearpass_switch_action != 'none'
           changed_when: false
+          no_log: true
 
       always:
         - name: Check whether an original profile backup was written

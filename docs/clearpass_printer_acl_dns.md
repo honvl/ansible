@@ -112,18 +112,57 @@ The script performs no automatic rollback or write retries.
    as **Password**. Leave SSH keys and privilege escalation/Authorize fields empty
    or disabled. These values are API client credentials, not an interactive
    ClearPass administrator login.
-3. Attach **ClearPass API** to the job template's **Credentials** field. To
-   reauthenticate printers (below), also attach the switches' SSH **Machine**
-   credential, as used by the IOS jobs.
+3. Attach **ClearPass API** to the job template's **Credentials** field.
 4. Use playbook `clearpass_printer_acl_dns.yml` and an inventory with localhost,
-   such as **Local Automation**. The printers' switches are added at run time.
-   Sync project branch **aap2**, which contains the script and Network credential
-   support.
+   such as **Local Automation**. Sync project branch **aap2**.
+
+To reauthenticate printers on their switches (below), the job also needs the
+switches' login, which is a **Network** credential too. A job template takes only
+one credential of each type, so the ClearPass API client moves to a custom
+credential type:
+
+1. **Administration > Credential Types > Create credential type**, named
+   **ClearPass API Client**:
+
+   Input configuration:
+
+   ```yaml
+   fields:
+     - id: client_id
+       type: string
+       label: Client ID
+     - id: client_secret
+       type: string
+       label: Client Secret
+       secret: true
+   required:
+     - client_id
+     - client_secret
+   ```
+
+   Injector configuration:
+
+   ```yaml
+   env:
+     CLEARPASS_CLIENT_ID: '{{ client_id }}'
+     CLEARPASS_CLIENT_SECRET: '{{ client_secret }}'
+   ```
+
+2. Create a credential of that type with the API client's ID and secret (the same
+   values as the **ClearPass API** Network credential).
+3. On the job template, replace **ClearPass API** with the new credential and add
+   the switches' Network credential.
+
+With `clearpass_printer_ports` set, the job uses the Network credential only to
+log in to the switches, never for ClearPass, and stops with an explanation if
+either credential is missing. Without printer ports, a Network credential still
+works as the ClearPass client, as before.
 
 The built-in Network credential injects `ANSIBLE_NET_USERNAME` and
-`ANSIBLE_NET_PASSWORD`; the playbook passes them to the script as
-`CLEARPASS_CLIENT_ID` and `CLEARPASS_CLIENT_SECRET`. It runs locally in the EE and
-calls the ClearPass HTTPS API. No SSH connection or custom injector is needed.
+`ANSIBLE_NET_PASSWORD`. Without printer ports, the playbook passes them to the
+script as `CLEARPASS_CLIENT_ID` and `CLEARPASS_CLIENT_SECRET`; with printer ports,
+they are the switch login. The script runs locally in the EE and calls the
+ClearPass HTTPS API.
 It uses `ansible_playbook_python`, the job's existing interpreter, so no EE rebuild
 is required.
 
@@ -230,9 +269,10 @@ still has the old addresses fails the job (after the email).
 
 **Inventory and login.** The job keeps the **Local Automation** inventory. The
 playbook adds each switch named in `clearpass_printer_ports` for the run, at
-`<switch>.ad.dpw.com` (`clearpass_switch_domain`), using `network_cli` and the
-attached Machine credential, with `enable` if the login is not already
-privileged. If a name does not resolve, give its address:
+`<switch>.ad.dpw.com` (`clearpass_switch_domain`) over `network_cli`. It logs in
+with the attached Network credential (`ANSIBLE_NET_USERNAME`, `ANSIBLE_NET_PASSWORD`
+or `ANSIBLE_NET_SSH_KEYFILE`) and runs `enable` with its Authorize password if the
+login is not already privileged. If a name does not resolve, give its address:
 
 ```yaml
 clearpass_switch_addresses:
