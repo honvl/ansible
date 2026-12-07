@@ -18,7 +18,6 @@ import re
 import socket
 import ssl
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,8 +28,6 @@ ATTRIBUTE_TYPE = "Radius:Cisco"
 ATTRIBUTE_NAME = "Cisco-IP-Downloadable-ACL"
 HOSTS = ("a01.ugwdevice.net", "b01.ugwdevice.net")
 COA_PROFILE = "[Cisco - Reauthenticate-Session]"
-COA_POLL_SECONDS = 2
-COA_POLL_LIMIT = 30
 EXIT_COA_FAILED = 3
 MAC_PATTERN = re.compile(r"[0-9a-f]{12}")
 IP_PATTERN = r"[0-9]+(?:\.[0-9]+){3}"
@@ -323,21 +320,28 @@ def check_coa_profile(client, name):
     return {"name": name, "id": profile["id"], "type": profile.get("type")}
 
 
-def active_sessions(client, mac):
-    """Active ClearPass sessions for one MAC, refusing results the filter did not select."""
+def active_session(client, mac):
+    """Newest open ClearPass session for one MAC, or None.
+
+    Same query as the weekend bounce script: no Acct-Terminate-Cause means the
+    session is still open, and sort=-id with limit=1 skips stale older records.
+    """
     query = urllib.parse.urlencode({
-        "filter": json.dumps({"mac_address": {"$in": mac_variants(mac)}, "state": "active"}),
-        "limit": 1000})
+        "filter": json.dumps({"mac_address": {"$in": mac_variants(mac)},
+                              "acctterminatecause": {"$exists": False}}),
+        "sort": "-id", "offset": 0, "limit": 1, "calculate_count": "false"})
     result = client.request("GET", "/api/session?" + query)
     items = (result.get("_embedded") or {}).get("items") if isinstance(result, dict) else None
     if not isinstance(items, list):
         raise UpdateError("ClearPass returned an unexpected session list")
-    for item in items:
-        stored = re.sub(r"[\s:.\-]", "", str(item.get("mac_address", ""))).lower()
-        if stored != mac or item.get("state") != "active":
-            # An ignored filter would otherwise send CoA to sessions that are not printers.
-            raise UpdateError("ClearPass did not apply the session filter; refusing to send CoA")
-    return items
+    if not items:
+        return None
+    item = items[0]
+    stored = re.sub(r"[\s:.\-]", "", str(item.get("mac_address", ""))).lower()
+    if stored != mac or item.get("acctterminatecause") or not str(item.get("id", "")).strip():
+        # An ignored filter would otherwise reauthorize a session that is not this printer.
+        raise UpdateError("ClearPass did not apply the session filter; refusing to send CoA")
+    return item
 
 
 def session_summary(item):
@@ -345,46 +349,29 @@ def session_summary(item):
             ("id", "mac_address", "nas_name", "nasipaddress", "nasportid", "framedipaddress", "acctstarttime")}
 
 
-def send_coa(client, stored_mac, profile_name):
-    path = "/api/session-action/coa/mac/{}?async=false".format(urllib.parse.quote(stored_mac, safe=""))
-    result = client.request("POST", path, {"enforcement_profile": [profile_name]}) or {}
-    polls = 0
-    while result.get("status") in ("pending", "running") and result.get("action_id") and polls < COA_POLL_LIMIT:
-        time.sleep(COA_POLL_SECONDS)
-        polls += 1
-        result = client.request("GET", "/api/session-action/" + urllib.parse.quote(
-            str(result["action_id"]), safe="")) or {}
-    messages = [item.get("message") for item in (result.get("_embedded") or {}).get("items") or []
-                if isinstance(item, dict) and item.get("message")]
-    report = {key: result.get(key) for key in
-              ("action_id", "status", "count", "count_success", "count_failed")}
-    report["messages"] = messages
-    ok = (result.get("status") == "complete" and (result.get("count_success") or 0) >= 1
-          and not result.get("count_failed"))
-    return ok, report
+def send_coa(client, session_id, profile_name):
+    """Same call and body as the weekend bounce script; any HTTP error raises UpdateError."""
+    path = "/api/session/{}/reauthorize".format(urllib.parse.quote(str(session_id), safe=""))
+    response = client.request("POST", path, {"confirm_reauthorize": True,
+                                              "reauthorize_profile": profile_name})
+    return response if isinstance(response, dict) else {}
 
 
 def reauthorize(client, macs, profile_name, send):
-    """Look up each printer's active session; send CoA only when send is true and a session exists."""
+    """Look up each printer's newest open session; send CoA only when send is true and one exists."""
     results = []
     for mac in macs:
         entry = {"mac": mac}
         try:
-            sessions = active_sessions(client, mac)
-            entry["sessions"] = [session_summary(s) for s in sessions]
-            if not sessions:
+            session = active_session(client, mac)
+            entry["sessions"] = [session_summary(session)] if session else []
+            if not session:
                 entry["result"] = "no_active_session"
             elif not send:
                 entry["result"] = "would_reauthorize"
             else:
-                stored = {str(s.get("mac_address")) for s in sessions}
-                ok = True
-                entry["coa"] = []
-                for stored_mac in sorted(stored):
-                    sent_ok, report = send_coa(client, stored_mac, profile_name)
-                    ok = ok and sent_ok
-                    entry["coa"].append(report)
-                entry["result"] = "reauthorized" if ok else "failed"
+                entry["response"] = send_coa(client, session["id"], profile_name)
+                entry["result"] = "reauthorized"
         except (UpdateError, ValueError, OSError) as exc:
             entry.update(result="failed", error=str(exc))
         results.append(entry)

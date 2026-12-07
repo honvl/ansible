@@ -184,22 +184,39 @@ and verified, and the original profile is still retained in the job artifacts.
 ## Reauthorizing printers after an ACL change
 
 A changed dACL reaches a printer's switch port only when the session
-reauthenticates. List the printers in the job's Extra Variables, and after every
-verified ACL write ClearPass sends each printer's session a RADIUS CoA:
+reauthenticates. List the printers in the job template's Extra Variables, and
+after every verified ACL write ClearPass reauthorizes each printer's session.
+The London printers (MAB, DATA domain) as of 2026-12-07:
 
 ```yaml
 clearpass_coa_macs:
-  - 00:1b:a9:12:34:56
-  - 001b.a912.3457      # any common format; a comma-separated string also works
+  - dcc2.c976.88a4   # London Fl 0, Fi6/0/33
+  - dcc2.c976.c3be   # London Fl 0, Fi2/0/26
+  - dcc2.c975.e278   # London Fl 3 (sw0-ln-fl3), Fi2/0/33
+  - dcc2.c975.e29e   # London Fl 3 (sw0-ln-fl3), Fi5/0/2
 # clearpass_coa_profile: "[Cisco - Reauthenticate-Session]"   # the default
 ```
 
-For each MAC the script looks up its active ClearPass session (`GET /api/session`,
-filtered on that MAC and `state: active`). It then sends
-`POST /api/session-action/coa/mac/<MAC as ClearPass stores it>?async=false` with the
-CoA enforcement profile, and polls the action until it completes. Reauthenticate
-keeps the port up, so printers do not lose link. The switch and port come from
-ClearPass's session record; no switch list is needed.
+Any common MAC format works, and a comma-separated string is accepted too. The
+switch and port come from ClearPass's session record; no switch list is needed.
+
+The calls are the ones the existing weekend bounce script (`bounceciscoport`)
+already uses successfully against this ClearPass:
+
+1. `GET /api/session` with `sort=-id`, `limit=1` and the filter
+   `{"mac_address": {"$in": [...]}, "acctterminatecause": {"$exists": false}}`:
+   the newest session that has not ended. Older stale records are skipped. The
+   `$in` list holds the MAC in bare, colon and dash forms, upper and lower case,
+   because the stored format is not documented. The weekend script filters on the
+   machine `username` instead, which printers using MAB do not have.
+2. `POST /api/session/<id>/reauthorize` with
+   `{"confirm_reauthorize": true, "reauthorize_profile": "<CoA profile>"}`.
+
+The weekend script uses `[Cisco - Bounce-Host-Port]`, which takes the port down
+and up. This job defaults to `[Cisco - Reauthenticate-Session]`, which keeps the
+link up and only re-runs authentication, so the switch downloads the dACL named
+in the new Access-Accept. If the pilot shows the printers keep the old rules, set
+`clearpass_coa_profile: "[Cisco - Bounce-Host-Port]"`.
 
 - **Only after a change.** Scheduled runs with an unchanged ACL make no session
   lookups and send nothing. A forced rewrite counts as a change.
@@ -209,15 +226,15 @@ ClearPass's session record; no switch list is needed.
 - **Before writing**, the script confirms the CoA enforcement profile exists. If it
   does not, the job fails without changing the ACL.
 - **Offline printers** are reported as `no_active_session` and skipped. If none of
-  the listed MACs has an active session, that counts as a failure: it usually means
+  the listed MACs has an open session, that counts as a failure: it usually means
   a wrong MAC list or a MAC format ClearPass does not match.
-- **Failures** (CoA rejected, not finished after 60 s, API errors) do not stop the
-  other printers. The script exits 3: the ACL was written and verified, but a
-  reauthorization failed. The playbook still sends the email, with the per-printer
-  result, and then fails the job.
-- **Safety:** if ClearPass returns a session whose MAC is not the one requested
-  (for example because it ignored the filter), the script refuses to send CoA for
-  that MAC.
+- **Failures** (an HTTP error from the reauthorize call or the session lookup) do
+  not stop the other printers. The script exits 3: the ACL was written and
+  verified, but a reauthorization failed. The playbook still sends the email,
+  with the per-printer result, and then fails the job.
+- **Safety:** if ClearPass returns a session for a different MAC, or one that has
+  ended (for example because it ignored the filter), the script refuses to
+  reauthorize it.
 
 To reauthorize without touching DNS or the ACL, for a pilot on one printer or to
 retry printers that failed earlier, run:
@@ -225,7 +242,7 @@ retry printers that failed earlier, run:
 ```yaml
 clearpass_coa_only: true
 clearpass_apply: true          # false previews the sessions only
-clearpass_coa_macs: [00:1b:a9:12:34:56]
+clearpass_coa_macs: [dcc2.c976.88a4]
 ```
 
 This sends no email. Standalone: `--coa-mac MAC` (repeatable), `--coa-profile NAME`
@@ -233,27 +250,21 @@ and `--coa-only`.
 
 ### Prerequisites and things to confirm on the live system
 
-- **Switch:** `aaa server radius dynamic-author` with a `client <ClearPass IP>
-  server-key ...` entry for every ClearPass server that can send CoA. Cisco listens
-  on UDP 1700 by default and ClearPass sends to 3799 by default; make them match.
-  UDP must be open from ClearPass to the switches.
-- **ClearPass:** in each switch's Network Device entry, enable RADIUS CoA with the
-  same port.
-- **API client:** its operator profile must allow active-session reads and session
-  actions (CoA) as well as enforcement profiles.
-  `GET /api/tokenprivileges/privileges` lists what the token has.
-- **Built-in profile name:** the default `[Cisco - Reauthenticate-Session]` is the
-  built-in name as expected in ClearPass, including brackets. The preview fails
-  clearly if it differs; set `clearpass_coa_profile` to the exact name.
-- **API details:** these endpoints were taken from the ClearPass 6.14 API reference,
-  which does not document the stored MAC format, whether `enforcement_profile`
-  takes names or IDs, or the no-session response. Run a preview first, then a
-  `clearpass_coa_only` pilot on one printer.
+- **Switch and ClearPass CoA:** already in place for the London switches if the
+  weekend bounce script works on them (`aaa server radius dynamic-author`, and
+  RADIUS CoA in each switch's Network Device entry).
+- **API client:** the AAP job's API client needs the same session read and
+  reauthorize privileges as the weekend script's client, in addition to
+  enforcement profiles. `GET /api/tokenprivileges/privileges` lists what a token
+  has.
+- **MAC filter:** `$exists` is proven by the weekend script; `$in` on
+  `mac_address` is not yet. A preview with the four MACs above confirms it: each
+  should show its switch and port.
 - **dACL caching:** the switch caches downloadable ACLs by name. Confirm the new
   rules arrive: before and after a pilot, compare
   `show access-session interface <port> details` (ACL name) and
   `show ip access-lists` on the printer's port. If the name does not change when
-  the content changes, a reauthentication will not fetch the new rules.
+  the content changes, a reauthentication may not fetch the new rules.
 
 ## Inspecting an ACL formatting mismatch
 
@@ -283,8 +294,6 @@ or set it to `false` to return to normal preview/apply behavior.
 - [PATCH an enforcement profile](https://developer.arubanetworks.com/cppm/reference/enforcementprofilebyenforcement_profile_idpatch)
 - [ClearPass 6.11 API clients](https://arubanetworking.hpe.com/techdocs/ClearPass/6.11/Guest/Content/AdministrationTasks1/CreateEditAPIclient.htm)
 - [Active sessions API](https://developer.arubanetworks.com/cppm/reference/activesessionget)
-- [CoA by MAC](https://developer.arubanetworks.com/cppm/reference/sessionactioncoamacbymac_addresspost)
-  and [action status](https://developer.arubanetworks.com/cppm/reference/sessionactionbyaction_idget)
 - [AAP 2.6 built-in Network credential and injected variables](https://docs.redhat.com/en/documentation/red_hat_ansible_automation_platform/2.6/secure-ref_controller_credential_network)
 
 ```sh
