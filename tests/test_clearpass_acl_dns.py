@@ -10,8 +10,6 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-import urllib.error
-import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import clearpass_acl_dns as acl
@@ -41,10 +39,6 @@ def profile():
                 {"type": "Radius:Cisco", "name": "Cisco-AVPair", "value": "other=value"}]}
 
 
-PRINTER = "00:1b:a9:12:34:56"
-PRINTER_HEX = "001ba9123456"
-
-
 class FakeClient:
     def __init__(self):
         self.value = profile()
@@ -52,13 +46,6 @@ class FakeClient:
         self.before_patch = None
         self.bad_readback = False
         self.render_html = False
-        self.coa_profiles = {acl.COA_PROFILE: {"id": 7, "name": acl.COA_PROFILE, "type": "RADIUS_CoA"}}
-        # ClearPass's stored MAC format is not documented: the fake stores it in upper case.
-        self.sessions = [{"id": 1, "mac_address": "001BA9123456", "acctterminatecause": None,
-                          "nas_name": "lon-sw-01", "nasipaddress": "10.20.0.11",
-                          "nasportid": "GigabitEthernet1/0/7"}]
-        self.coa_error = None
-        self.ignore_session_filter = False
 
     def response(self):
         value = copy.deepcopy(self.value)
@@ -67,33 +54,11 @@ class FakeClient:
         return value
 
     def profile(self, name):
-        if name in self.coa_profiles:
-            return copy.deepcopy(self.coa_profiles[name])
-        if name != self.value["name"]:
-            raise acl.UpdateError("ClearPass GET profile failed: HTTP 404")
+        assert name == self.value["name"]
         return self.response()
-
-    def coa_calls(self):
-        return [call for call in self.calls if call[1].endswith("/reauthorize")]
 
     def request(self, method, path, body=None):
         self.calls.append((method, path, copy.deepcopy(body)))
-        if path.startswith("/api/session?"):
-            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
-            wanted = json.loads(query["filter"][0])
-            assert wanted["acctterminatecause"] == {"$exists": False}
-            assert (query["sort"], query["limit"]) == (["-id"], ["1"])
-            if self.ignore_session_filter:
-                items = [{"id": 99, "mac_address": "aabbccddeeff", "acctterminatecause": None}]
-            else:
-                items = sorted((s for s in self.sessions if not s.get("acctterminatecause")
-                                and s["mac_address"] in wanted["mac_address"]["$in"]),
-                               key=lambda s: -s["id"])[:1]
-            return {"_embedded": {"items": copy.deepcopy(items)}}
-        if path.endswith("/reauthorize"):
-            if self.coa_error:
-                raise acl.UpdateError(self.coa_error)
-            return {}
         if method == "PATCH":
             if self.before_patch:
                 self.before_patch()
@@ -454,167 +419,30 @@ class UpdateTests(unittest.TestCase):
             self.assertIn("error", json.loads(output.getvalue()))
 
 
-class ReauthorizeTests(unittest.TestCase):
-    def setUp(self):
-        self.client = FakeClient()
-        self.resolver = patch.object(acl, "resolve_ipv4", side_effect=lambda host: ANSWERS[host])
-        self.resolver.start()
-        self.addCleanup(self.resolver.stop)
-        self.work = tempfile.TemporaryDirectory()
-        self.addCleanup(self.work.cleanup)
-        self.backup = Path(self.work.name) / "before.json"
+class AclAddressTests(unittest.TestCase):
+    def test_lists_public_https_hosts_in_order_for_any_separator(self):
+        expected = ["13.193.137.162", "13.193.137.163", "52.69.224.204", "52.69.224.205"]
+        for separator in ("\n", "\r\n", "<br>", "<br />"):
+            with self.subTest(separator=separator):
+                self.assertEqual(acl.acl_addresses(CURRENT.replace("\n", separator)), expected)
 
-    def run_main(self, *args):
-        with patch.object(acl, "ClearPass", return_value=self.client):
+    def test_update_reports_the_addresses_it_will_write(self):
+        client = FakeClient()
+        with patch.object(acl, "resolve_ipv4", side_effect=lambda host: ANSWERS[host]):
+            result = acl.update(client, acl.PROFILE)
+        self.assertEqual(result["acl_addresses"],
+                         ["13.193.137.170", "13.193.137.171", "52.69.224.210", "52.69.224.211"])
+
+    def test_inspect_reports_current_addresses_and_survives_unparseable_acls(self):
+        client = FakeClient()
+        with patch.object(acl, "ClearPass", return_value=client):
             with contextlib.redirect_stdout(io.StringIO()) as output:
-                code = acl.main(["--url", "https://clearpass.example.com"] + list(args))
-        return code, json.loads(output.getvalue())
-
-    def test_mac_formats_normalize_and_deduplicate(self):
-        self.assertEqual(acl.normalize_macs(["00:1B:A9:12:34:56", "001b.a912.3456, 00-1b-a9-12-34-57"]),
-                         [PRINTER_HEX, "001ba9123457"])
-        for bad in ("00:1b:a9:12:34", "zz1ba9123456", "00:1b:a9:12:34:56:78"):
-            with self.subTest(bad=bad), self.assertRaises(acl.UpdateError):
-                acl.normalize_mac(bad)
-
-    def test_invalid_mac_fails_before_any_clearpass_call(self):
-        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", "not-a-mac")
-        self.assertEqual(code, 1)
-        self.assertIn("Invalid printer MAC", result["error"])
-        self.assertEqual(self.client.calls, [])
-
-    def test_verified_write_reauthorizes_using_the_stored_mac(self):
-        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
-        self.assertEqual(code, 0)
-        self.assertTrue(result["changed"])
-        self.assertEqual(result["coa"]["counts"], {"reauthorized": 1})
-        methods = [c[0] for c in self.client.calls]
-        self.assertLess(methods.index("PATCH"), [i for i, c in enumerate(self.client.calls) if "session" in c[1]][0])
-        (method, path, body), = self.client.coa_calls()
-        self.assertEqual((method, body), ("POST", {"confirm_reauthorize": True,
-                                                   "reauthorize_profile": acl.COA_PROFILE}))
-        self.assertEqual(path, "/api/session/1/reauthorize")
-        self.assertIn("lon-sw-01 GigabitEthernet1/0/7", result["coa"]["summary"])
-
-    def test_preview_looks_up_sessions_but_never_sends_coa_or_writes(self):
-        code, result = self.run_main("--coa-mac", PRINTER)
-        self.assertEqual(code, 0)
-        self.assertEqual(result["coa"]["counts"], {"would_reauthorize": 1})
-        self.assertFalse(result["coa"]["sent"])
-        self.assertEqual(self.client.coa_calls(), [])
-        self.assertNotIn("PATCH", [c[0] for c in self.client.calls])
-
-    def test_unchanged_scheduled_run_makes_no_session_or_coa_calls(self):
-        self.client.value["attributes"][1]["value"] = acl.rewrite_acl(CURRENT, ANSWERS)
-        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
-        self.assertEqual(code, 0)
-        self.assertFalse(result["changed"])
-        self.assertNotIn("coa", result)
-        self.assertEqual(self.client.calls, [])
-
-    def test_missing_coa_profile_refuses_before_writing(self):
-        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER,
-                                     "--coa-profile", "Cisco - Reauthenticate-Session")
-        self.assertEqual(code, 1)
-        self.assertIn("404", result["error"])
-        self.assertEqual(self.client.calls, [])
-        self.assertFalse(self.backup.exists())
-
-    def test_offline_printer_is_skipped_and_others_reauthorized(self):
-        code, result = self.run_main("--apply", "--backup", str(self.backup),
-                                     "--coa-mac", PRINTER + ",00:1b:a9:12:34:57")
-        self.assertEqual(code, 0)
-        self.assertEqual(result["coa"]["counts"], {"reauthorized": 1, "no_active_session": 1})
-        self.assertEqual(len(self.client.coa_calls()), 1)
-
-    def test_no_listed_printer_online_reports_failure_after_verified_write(self):
-        self.client.sessions = []
-        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
-        self.assertEqual(code, acl.EXIT_COA_FAILED)
-        self.assertTrue(result["changed"])
-        self.assertTrue(result["verified"])
-        self.assertIn("No listed MAC", result["coa"]["error"])
-
-    def test_rejected_reauthorize_exits_3_with_acl_still_reported(self):
-        self.client.coa_error = "ClearPass POST /api/session/1/reauthorize failed: HTTP 422"
-        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
-        self.assertEqual(code, acl.EXIT_COA_FAILED)
-        self.assertTrue(result["changed"])
-        self.assertTrue(result["verified"])
-        self.assertEqual(result["coa"]["counts"], {"failed": 1})
-        self.assertIn("HTTP 422", result["coa"]["summary"])
-
-    def test_only_the_newest_open_session_is_reauthorized(self):
-        self.client.sessions += [
-            {"id": 5, "mac_address": "001BA9123456", "acctterminatecause": None, "nas_name": "lon-sw-02",
-             "nasportid": "Gi2/0/1"},
-            {"id": 9, "mac_address": "001BA9123456", "acctterminatecause": "Lost-Carrier"}]
-        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
-        self.assertEqual(code, 0)
-        self.assertEqual([c[1] for c in self.client.coa_calls()], ["/api/session/5/reauthorize"])
-        self.assertIn("lon-sw-02 Gi2/0/1", result["coa"]["summary"])
-
-    def test_ignored_session_filter_refuses_to_send_coa(self):
-        self.client.ignore_session_filter = True
-        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
-        self.assertEqual(code, acl.EXIT_COA_FAILED)
-        self.assertIn("did not apply the session filter", result["coa"]["summary"])
-        self.assertEqual(self.client.coa_calls(), [])
-
-    def test_coa_only_skips_dns_and_acl(self):
-        with patch.object(acl, "resolve_ipv4") as resolve:
-            code, preview = self.run_main("--coa-only", "--coa-mac", PRINTER)
-            self.assertEqual(code, 0)
-            self.assertEqual(preview["coa"]["counts"], {"would_reauthorize": 1})
-            self.assertEqual(self.client.coa_calls(), [])
-            code, result = self.run_main("--coa-only", "--apply", "--coa-mac", PRINTER)
-            resolve.assert_not_called()
-        self.assertEqual(code, 0)
-        self.assertFalse(result["changed"])
-        self.assertTrue(result["coa"]["sent"])
-        self.assertEqual(result["coa"]["counts"], {"reauthorized": 1})
-        self.assertNotIn("PATCH", [c[0] for c in self.client.calls])
-        self.assertNotIn(acl.PROFILE, json.dumps(self.client.calls))
-
-    def test_coa_only_requires_macs(self):
-        code, result = self.run_main("--coa-only", "--apply")
-        self.assertEqual(code, 1)
-        self.assertIn("--coa-mac", result["error"])
-
-
-class HttpErrorTests(unittest.TestCase):
-    def client(self, status, body):
-        with patch.dict(os.environ, {"CLEARPASS_ACCESS_TOKEN": "token"}):
-            client = acl.ClearPass("https://clearpass.example.com")
-
-        class Opener:
-            def open(self, request, timeout):
-                raise urllib.error.HTTPError(request.full_url, status, "error", {}, io.BytesIO(body))
-
-        client.opener = Opener()
-        return client
-
-    def test_session_errors_include_clearpass_explanation(self):
-        body = json.dumps({"type": "x", "title": "Bad Request", "status": 400,
-                           "detail": "Invalid session"}).encode()
-        with self.assertRaises(acl.UpdateError) as caught:
-            self.client(400, body).request("POST", "/api/session/0000dc70%7Cdcc2c97688a4/reauthorize", {})
-        self.assertEqual(str(caught.exception), "ClearPass POST /api/session/0000dc70%7Cdcc2c97688a4/reauthorize"
-                         " failed: HTTP 400 (Bad Request - Invalid session)")
-
-    def test_validation_messages_and_non_json_bodies(self):
-        body = json.dumps({"validation_messages": {"reauthorize_profile": "Not found"}}).encode()
-        with self.assertRaisesRegex(acl.UpdateError, "reauthorize_profile.*Not found"):
-            self.client(422, body).request("POST", "/api/session/1/reauthorize", {})
-        with self.assertRaisesRegex(acl.UpdateError, r"HTTP 400$"):
-            self.client(400, b"<html>oops</html>").request("POST", "/api/session/1/reauthorize", {})
-
-    def test_profile_and_token_errors_never_include_the_body(self):
-        body = json.dumps({"title": "Bad Request", "detail": "secret-attribute-value"}).encode()
-        for path in ("/api/enforcement-profile/123", "/api/oauth"):
-            with self.subTest(path=path), self.assertRaises(acl.UpdateError) as caught:
-                self.client(400, body).request("PATCH", path, {})
-            self.assertNotIn("secret-attribute-value", str(caught.exception))
+                self.assertEqual(acl.main(["--url", "https://clearpass.example.com", "--inspect"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["acl_addresses"][0], "13.193.137.162")
+            client.value["attributes"][1]["value"] = BEFORE + AFTER
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(acl.main(["--url", "https://clearpass.example.com", "--inspect"]), 0)
+            self.assertNotIn("acl_addresses", json.loads(output.getvalue()))
 
 
 if __name__ == "__main__":

@@ -4,8 +4,8 @@
 Standard library only. Credentials: CLEARPASS_ACCESS_TOKEN, or
 CLEARPASS_CLIENT_ID + CLEARPASS_CLIENT_SECRET. All writes require --apply.
 The only non-RFC1918 HTTPS host permits must form one adjacent block.
-After a verified write, --coa-mac printers with an active session get a RADIUS
-CoA. Exit 3 means the ACL step succeeded but a reauthorization did not.
+The JSON result's acl_addresses lists the public HTTPS hosts the ACL contains,
+so the playbook can check each printer's switch has downloaded them.
 """
 import argparse
 import copy
@@ -27,9 +27,6 @@ PROFILE = "DPW-Wired-Printer-ACL-Combined"
 ATTRIBUTE_TYPE = "Radius:Cisco"
 ATTRIBUTE_NAME = "Cisco-IP-Downloadable-ACL"
 HOSTS = ("a01.ugwdevice.net", "b01.ugwdevice.net")
-COA_PROFILE = "[Cisco - Reauthenticate-Session]"
-EXIT_COA_FAILED = 3
-MAC_PATTERN = re.compile(r"[0-9a-f]{12}")
 IP_PATTERN = r"[0-9]+(?:\.[0-9]+){3}"
 RFC1918 = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 SEPARATOR_PATTERN = r"<br[ \t]*/?>(?:[ \t]*(?:\r\n|\n|\r))?|\r\n|\n|\r"
@@ -50,21 +47,6 @@ class UpdateError(Exception):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise UpdateError("ClearPass redirected the request; use its direct HTTPS URL")
-
-
-def error_detail(exc):
-    """ClearPass's problem+json title/detail/validation_messages, if any, as one short line."""
-    try:
-        body = json.loads(exc.read(4096) or b"{}")
-    except (OSError, ValueError):
-        return ""
-    if not isinstance(body, dict):
-        return ""
-    parts = [str(body[key]) for key in ("title", "detail") if body.get(key)]
-    if body.get("validation_messages"):
-        parts.append(json.dumps(body["validation_messages"], sort_keys=True))
-    text = " - ".join(parts).replace("\n", " ")
-    return " ({})".format(text[:500]) if text else ""
 
 
 class ClearPass:
@@ -110,12 +92,8 @@ class ClearPass:
                 raw = response.read()
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
-            message = "ClearPass {} {} failed: HTTP {}".format(method, path, exc.code)
-            # Token and profile errors may echo credentials or attributes: show
-            # ClearPass's explanation only for session lookups and reauthorizations.
-            if path.startswith("/api/session"):
-                message += error_detail(exc)
-            raise UpdateError(message) from exc
+            # Do not print response bodies: they may echo credentials or attributes.
+            raise UpdateError("ClearPass {} {} failed: HTTP {}".format(method, path, exc.code)) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise UpdateError("ClearPass {} request failed: {}".format(method, exc)) from exc
 
@@ -306,116 +284,12 @@ def save_exclusive(path, content):
         os.fsync(handle.fileno())
 
 
-def normalize_mac(value):
-    """Accept aa:bb:cc:dd:ee:ff, aa-bb-..., aabb.ccdd.eeff or bare hex; return bare lowercase hex."""
-    mac = re.sub(r"[\s:.\-]", "", str(value)).lower()
-    if not MAC_PATTERN.fullmatch(mac):
-        raise UpdateError("Invalid printer MAC address: {!r}".format(value))
-    return mac
+def acl_addresses(acl):
+    """Public HTTPS host addresses in the managed block, in ACL order."""
+    return [match[2] for _, match in cloud_block(normalize_acl(acl))[3]]
 
 
-def normalize_macs(values):
-    macs = []
-    for value in values or ():
-        for item in str(value).split(","):
-            if item.strip():
-                mac = normalize_mac(item)
-                if mac not in macs:
-                    macs.append(mac)
-    return macs
-
-
-def mac_variants(mac):
-    """ClearPass's stored MAC format is not documented; match the common spellings."""
-    pairs = [mac[i:i + 2] for i in range(0, 12, 2)]
-    variants = []
-    for text in (mac, ":".join(pairs), "-".join(pairs)):
-        variants += [text, text.upper()]
-    return variants
-
-
-def check_coa_profile(client, name):
-    profile = client.profile(name)
-    return {"name": name, "id": profile["id"], "type": profile.get("type")}
-
-
-def active_session(client, mac):
-    """Newest open ClearPass session for one MAC, or None.
-
-    Same query as the weekend bounce script: no Acct-Terminate-Cause means the
-    session is still open, and sort=-id with limit=1 skips stale older records.
-    """
-    query = urllib.parse.urlencode({
-        "filter": json.dumps({"mac_address": {"$in": mac_variants(mac)},
-                              "acctterminatecause": {"$exists": False}}),
-        "sort": "-id", "offset": 0, "limit": 1, "calculate_count": "false"})
-    result = client.request("GET", "/api/session?" + query)
-    items = (result.get("_embedded") or {}).get("items") if isinstance(result, dict) else None
-    if not isinstance(items, list):
-        raise UpdateError("ClearPass returned an unexpected session list")
-    if not items:
-        return None
-    item = items[0]
-    stored = re.sub(r"[\s:.\-]", "", str(item.get("mac_address", ""))).lower()
-    if stored != mac or item.get("acctterminatecause") or not str(item.get("id", "")).strip():
-        # An ignored filter would otherwise reauthorize a session that is not this printer.
-        raise UpdateError("ClearPass did not apply the session filter; refusing to send CoA")
-    return item
-
-
-def session_summary(item):
-    return {key: item.get(key) for key in
-            ("id", "mac_address", "nas_name", "nasipaddress", "nasportid", "framedipaddress", "acctstarttime")}
-
-
-def send_coa(client, session_id, profile_name):
-    """Same call and body as the weekend bounce script; any HTTP error raises UpdateError."""
-    path = "/api/session/{}/reauthorize".format(urllib.parse.quote(str(session_id), safe=""))
-    response = client.request("POST", path, {"confirm_reauthorize": True,
-                                              "reauthorize_profile": profile_name})
-    return response if isinstance(response, dict) else {}
-
-
-def reauthorize(client, macs, profile_name, send):
-    """Look up each printer's newest open session; send CoA only when send is true and one exists."""
-    results = []
-    for mac in macs:
-        entry = {"mac": mac}
-        try:
-            session = active_session(client, mac)
-            entry["sessions"] = [session_summary(session)] if session else []
-            if not session:
-                entry["result"] = "no_active_session"
-            elif not send:
-                entry["result"] = "would_reauthorize"
-            else:
-                entry["response"] = send_coa(client, session["id"], profile_name)
-                entry["result"] = "reauthorized"
-        except (UpdateError, ValueError, OSError) as exc:
-            entry.update(result="failed", error=str(exc))
-        results.append(entry)
-    counts = {}
-    for entry in results:
-        counts[entry["result"]] = counts.get(entry["result"], 0) + 1
-    report = {"profile": profile_name, "sent": send, "counts": counts, "results": results,
-              "failed": counts.get("failed", 0) > 0}
-    if macs and counts.get("no_active_session", 0) == len(macs):
-        report["failed"] = True
-        report["error"] = ("No listed MAC has an active ClearPass session; check the MAC list "
-                           "and that ClearPass sees the printers")
-    lines = []
-    for entry in results:
-        where = ", ".join("{} {}".format(s.get("nas_name") or s.get("nasipaddress") or "?",
-                                         s.get("nasportid") or "?") for s in entry.get("sessions", []))
-        lines.append("{}: {}{}{}".format(entry["mac"], entry["result"], " on " + where if where else "",
-                                         " (" + entry["error"] + ")" if entry.get("error") else ""))
-    if report.get("error"):
-        lines.append(report["error"])
-    report["summary"] = "\n".join(lines)
-    return report
-
-
-def update(client, profile_name, apply=False, backup=None, force=False, coa_macs=(), coa_profile=COA_PROFILE):
+def update(client, profile_name, apply=False, backup=None, force=False):
     profile = client.profile(profile_name)
     index = acl_index(profile)
     current = profile["attributes"][index]["value"]
@@ -425,18 +299,13 @@ def update(client, profile_name, apply=False, backup=None, force=False, coa_macs
     # GET may render stored newlines as HTML. Compare logical content to avoid
     # writing on every scheduled run. --force repairs an earlier HTML-valued PATCH.
     pending = comparison_lines(desired) != comparison_lines(current) or force
-    result = {"profile": profile_name, "resolved": resolved, "would_change": pending,
+    result = {"profile": profile_name, "resolved": resolved, "acl_addresses": acl_addresses(desired),
+              "would_change": pending,
               "changed": False, "mode": "apply" if apply else "preview",
               "forced": force, "outgoing_line_breaks": "LF",
               "diff": "".join(difflib.unified_diff(
                   acl_diff_lines(current), acl_diff_lines(desired),
                   fromfile="current", tofile="DNS"))}
-    if coa_macs and (pending or not apply):
-        # Check the CoA profile before any write, so a typo cannot leave printers on the old ACL.
-        result["coa_profile"] = check_coa_profile(client, coa_profile)
-    if not apply and coa_macs:
-        # Preview only: show which printers have sessions and where; send nothing.
-        result["coa"] = reauthorize(client, coa_macs, coa_profile, send=False)
     if not pending or not apply:
         return result
     if not backup:
@@ -455,18 +324,7 @@ def update(client, profile_name, apply=False, backup=None, force=False, coa_macs
         raise UpdateError("PATCH was sent but read-back verification differed; inspect verification_diagnostics before retrying",
                           verification, diagnostic_key="verification_diagnostics", write_attempted=True)
     result.update(changed=True, verified=True, backup=str(backup))
-    if coa_macs:
-        # The ACL is written and verified: report CoA problems, never raise past this point.
-        result["coa"] = reauthorize(client, coa_macs, coa_profile, send=True)
     return result
-
-
-def coa_only(client, coa_macs, coa_profile, apply=False):
-    if not coa_macs:
-        raise UpdateError("--coa-only needs at least one --coa-mac")
-    return {"changed": False, "mode": "coa-only" if apply else "coa-only preview",
-            "coa_profile": check_coa_profile(client, coa_profile),
-            "coa": reauthorize(client, coa_macs, coa_profile, send=apply)}
 
 
 def main(argv=None):
@@ -477,33 +335,27 @@ def main(argv=None):
     mode.add_argument("--apply", action="store_true", help="Write changes; default is preview only")
     mode.add_argument("--inspect", action="store_true", help="Read and describe the ACL's exact API formatting; no DNS lookup or PATCH")
     parser.add_argument("--force", action="store_true", help="Write even if DNS is unchanged; use once to repair previously stored HTML separators")
-    parser.add_argument("--coa-mac", action="append", default=[],
-                        help="Printer MAC to reauthorize after a verified ACL write; repeat or comma-separate")
-    parser.add_argument("--coa-profile", default=COA_PROFILE, help="ClearPass RADIUS CoA enforcement profile to send")
-    parser.add_argument("--coa-only", action="store_true",
-                        help="Skip DNS and the ACL; reauthorize --coa-mac sessions (sends only with --apply)")
     parser.add_argument("--backup", type=Path, help="New file for full original profile; required for writes")
     parser.add_argument("--ca-file", default=os.environ.get("CLEARPASS_CA_FILE") or None)
     parser.add_argument("--insecure", action="store_true", help="Disable certificate verification for testing")
     args = parser.parse_args(argv)
     if not args.url:
         parser.error("Set CLEARPASS_URL or pass --url")
-    if args.coa_only and (args.inspect or args.force):
-        parser.error("--coa-only cannot be combined with --inspect or --force")
     try:
-        coa_macs = normalize_macs(args.coa_mac)
         client = ClearPass(args.url, args.ca_file, args.insecure)
-        if args.coa_only:
-            result = coa_only(client, coa_macs, args.coa_profile, args.apply)
-        elif args.inspect:
+        if args.inspect:
             profile = client.profile(args.profile)
+            value = profile["attributes"][acl_index(profile)]["value"]
             result = {"changed": False, "mode": "inspect", "profile": args.profile,
-                      "acl_diagnostics": inspect_acl(profile["attributes"][acl_index(profile)]["value"])}
+                      "acl_diagnostics": inspect_acl(value)}
+            try:
+                result["acl_addresses"] = acl_addresses(value)
+            except UpdateError:
+                pass  # Inspection exists to diagnose unparseable ACLs; it must still succeed.
         else:
-            result = update(client, args.profile, args.apply, args.backup, args.force,
-                            coa_macs, args.coa_profile)
+            result = update(client, args.profile, args.apply, args.backup, args.force)
         print(json.dumps(result))
-        return EXIT_COA_FAILED if result.get("coa", {}).get("failed") else 0
+        return 0
     except (UpdateError, OSError, ValueError) as exc:
         result = {"changed": False, "error": str(exc)}
         if isinstance(exc, UpdateError) and exc.diagnostics is not None:

@@ -73,7 +73,6 @@ when the only change is the outgoing separator format.
 In ClearPass Guest, open **Administration > API Services > API Clients** and
 create an enabled **ClearPass REST API** client with **Client credentials** grant.
 Its operator profile needs permission to read and update enforcement profiles.
-With `clearpass_coa_macs` it also needs active-session read and CoA permissions.
 Use the writable **publisher's HTTPS origin**.
 
 For AAP 2.6, use the built-in **Network** credential described below; no custom
@@ -113,8 +112,11 @@ The script performs no automatic rollback or write retries.
    as **Password**. Leave SSH keys and privilege escalation/Authorize fields empty
    or disabled. These values are API client credentials, not an interactive
    ClearPass administrator login.
-3. Attach **ClearPass API** to the job template's **Credentials** field.
-4. Use playbook `clearpass_printer_acl_dns.yml` and an inventory with localhost.
+3. Attach **ClearPass API** to the job template's **Credentials** field. To
+   reauthenticate printers (below), also attach the switches' SSH **Machine**
+   credential, as used by the IOS jobs.
+4. Use playbook `clearpass_printer_acl_dns.yml` and an inventory with localhost,
+   such as **Local Automation**. The printers' switches are added at run time.
    Sync project branch **aap2**, which contains the script and Network credential
    support.
 
@@ -173,98 +175,81 @@ backup file. The script's JSON output contains the resolved addresses and ACL di
 After an applied write passes ClearPass read-back verification, the playbook
 emails `networking@davispolk.com`, `andy.coomber@davispolk.com`, and
 `trevor.turner@davispolk.com` with the ACL diff. This includes verified forced
-rewrites, which can have an empty rule diff. With `clearpass_coa_macs`, the
-email also lists each printer's reauthorization result.
+rewrites, which can have an empty rule diff. With `clearpass_printer_ports`, the
+email also lists each printer port's reauthentication result.
 Preview, check mode, inspection, unchanged scheduled runs, and failed or
 unverified updates skip mail. The sender is `networking@davispolk.com`, using the
 same `outlook.dpw.com:25` relay as `iosfreeinterfaces.yml`. The EE needs SMTP
 access to that relay. A mail error fails the job after the ACL has been written
 and verified, and the original profile is still retained in the job artifacts.
 
-## Reauthorizing printers after an ACL change
+## Reauthenticating printers after an ACL change
 
-A changed dACL reaches a printer's switch port only when the session
-reauthenticates. List the printers in the job template's Extra Variables, and
-after every verified ACL write ClearPass reauthorizes each printer's session.
-The London printers (MAB, DATA domain) as of 2026-12-07:
-
-```yaml
-clearpass_coa_macs:
-  - dcc2.c976.88a4   # London Fl 0, Fi6/0/33
-  - dcc2.c976.c3be   # London Fl 0, Fi2/0/26
-  - dcc2.c975.e278   # London Fl 3 (sw0-ln-fl3), Fi2/0/33
-  - dcc2.c975.e29e   # London Fl 3 (sw0-ln-fl3), Fi5/0/2
-# clearpass_coa_profile: "[Cisco - Reauthenticate-Session]"   # the default
-```
-
-Any common MAC format works, and a comma-separated string is accepted too. The
-switch and port come from ClearPass's session record; no switch list is needed.
-
-The calls are the ones the existing weekend bounce script (`bounceciscoport`)
-already uses successfully against this ClearPass:
-
-1. `GET /api/session` with `sort=-id`, `limit=1` and the filter
-   `{"mac_address": {"$in": [...]}, "acctterminatecause": {"$exists": false}}`:
-   the newest session that has not ended. Older stale records are skipped. The
-   `$in` list holds the MAC in bare, colon and dash forms, upper and lower case,
-   because the stored format is not documented. The weekend script filters on the
-   machine `username` instead, which printers using MAB do not have.
-2. `POST /api/session/<id>/reauthorize` with
-   `{"confirm_reauthorize": true, "reauthorize_profile": "<CoA profile>"}`.
-
-The weekend script uses `[Cisco - Bounce-Host-Port]`, which takes the port down
-and up. This job defaults to `[Cisco - Reauthenticate-Session]`, which keeps the
-link up and only re-runs authentication, so the switch downloads the dACL named
-in the new Access-Accept. If the pilot shows the printers keep the old rules, set
-`clearpass_coa_profile: "[Cisco - Bounce-Host-Port]"`.
-
-- **Only after a change.** Scheduled runs with an unchanged ACL make no session
-  lookups and send nothing. A forced rewrite counts as a change.
-- **Preview** (`clearpass_apply: false` or check mode) looks up the sessions and
-  shows, per MAC, the switch (`nas_name`/`nasipaddress`) and port it would
-  reauthorize. Nothing is sent.
-- **Before writing**, the script confirms the CoA enforcement profile exists. If it
-  does not, the job fails without changing the ACL.
-- **Offline printers** are reported as `no_active_session` and skipped. If none of
-  the listed MACs has an open session, that counts as a failure: it usually means
-  a wrong MAC list or a MAC format ClearPass does not match.
-- **Failures** (an HTTP error from the reauthorize call or the session lookup) do
-  not stop the other printers. The script exits 3: the ACL was written and
-  verified, but a reauthorization failed. The playbook still sends the email,
-  with the per-printer result, and then fails the job.
-- **Safety:** if ClearPass returns a session for a different MAC, or one that has
-  ended (for example because it ignored the filter), the script refuses to
-  reauthorize it.
-
-To reauthorize without touching DNS or the ACL, for a pilot on one printer or to
-retry printers that failed earlier, run:
+A changed dACL reaches a printer only when its switch session authenticates
+again. ClearPass's reauthorize (CoA) cannot do this for the London printers:
+ClearPass does not offer dynamic authorization for their sessions, and the API
+returns "error reauthorizing session". So the job logs in to the switches
+itself. List the printer ports in the job template's Extra Variables:
 
 ```yaml
-clearpass_coa_only: true
-clearpass_apply: true          # false previews the sessions only
-clearpass_coa_macs: [dcc2.c976.88a4]
+clearpass_printer_ports:
+  - {switch: sw0-ln-fl0, interface: Fi6/0/33, mac: dcc2.c976.88a4}
+  - {switch: sw0-ln-fl0, interface: Fi2/0/26, mac: dcc2.c976.c3be}
+  - {switch: sw0-ln-fl3, interface: Fi2/0/33, mac: dcc2.c975.e278}
+  - {switch: sw0-ln-fl3, interface: Fi5/0/2,  mac: dcc2.c975.e29e}
 ```
 
-This sends no email. Standalone: `--coa-mac MAC` (repeatable), `--coa-profile NAME`
-and `--coa-only`.
+After a verified ACL write, for each switch in the list:
 
-### Prerequisites and things to confirm on the live system
+1. `show access-session interface <port> details` confirms the session on the
+   port belongs to the listed MAC. A port with another device is reported and
+   never cleared.
+2. `clear access-session interface <port>` makes the printer authenticate again.
+   The link stays up and nothing changes in the running configuration; the
+   printer loses access for the few seconds MAB takes.
+3. The job waits for the port to show `Status: Authorized` for that MAC (up to
+   `clearpass_reauth_retries` × `clearpass_reauth_delay`, default 24 × 5 s).
+4. `show ip access-lists <the session's ACS ACL>` must contain exactly the public
+   HTTPS hosts ClearPass now has. This proves the switch downloaded the new ACL.
 
-- **Switch and ClearPass CoA:** already in place for the London switches if the
-  weekend bounce script works on them (`aaa server radius dynamic-author`, and
-  RADIUS CoA in each switch's Network Device entry).
-- **API client:** the AAP job's API client needs the same session read and
-  reauthorize privileges as the weekend script's client, in addition to
-  enforcement profiles. `GET /api/tokenprivileges/privileges` lists what a token
-  has.
-- **MAC filter:** `$exists` is proven by the weekend script; `$in` on
-  `mac_address` is not yet. A preview with the four MACs above confirms it: each
-  should show its switch and port.
-- **dACL caching:** the switch caches downloadable ACLs by name. Confirm the new
-  rules arrive: before and after a pilot, compare
-  `show access-session interface <port> details` (ACL name) and
-  `show ip access-lists` on the printer's port. If the name does not change when
-  the content changes, a reauthentication may not fetch the new rules.
+The results go into the job output and the email, one line per port. A port
+with the wrong device, one that does not authenticate again, or one whose ACL
+still has the old addresses fails the job (after the email).
+
+- **Only after a change.** Scheduled runs with an unchanged ACL do not log in to
+  the switches. A forced rewrite counts as a change.
+- **Preview** (`clearpass_apply: false` or check mode) runs only the `show`
+  commands: it reports, per port, whether the listed printer is there and
+  whether its ACL already matches what ClearPass would have. Nothing is cleared.
+  A wrong device fails the preview; an outdated ACL is a note.
+- **Reauthenticate only:** `clearpass_reauth_only: true` with
+  `clearpass_apply: true` skips DNS and the ACL write, clears the listed ports
+  and checks them against the ACL ClearPass has now. Use it for a pilot on one
+  port, or to retry. It sends no email. With `clearpass_apply: false` it is a
+  read-only check.
+
+**Inventory and login.** The job keeps the **Local Automation** inventory. The
+playbook adds each switch named in `clearpass_printer_ports` for the run, at
+`<switch>.ad.dpw.com` (`clearpass_switch_domain`), using `network_cli` and the
+attached Machine credential, with `enable` if the login is not already
+privileged. If a name does not resolve, give its address:
+
+```yaml
+clearpass_switch_addresses:
+  sw0-ln-fl3: 10.0.0.3
+```
+
+A switch the job cannot reach or log in to is reported as "no result from this
+switch" and fails the job.
+
+**Cached ACLs.** A switch keeps a downloaded ACL by name. If the ACL name does not
+change when its content does, a switch can keep the old content while another
+session still uses it. The ACL check catches this; clearing the remaining
+printers on that switch, for example with `clearpass_reauth_only`, releases it.
+
+**Pilot first.** A preview, then `clearpass_reauth_only: true` with one port,
+confirms the `clear access-session` command, the login and the ACL check on the
+real switches.
 
 ## Inspecting an ACL formatting mismatch
 
@@ -293,7 +278,6 @@ or set it to `false` to return to normal preview/apply behavior.
 - [Get an enforcement profile by name](https://developer.arubanetworks.com/cppm/reference/enforcementprofilenamebynameget)
 - [PATCH an enforcement profile](https://developer.arubanetworks.com/cppm/reference/enforcementprofilebyenforcement_profile_idpatch)
 - [ClearPass 6.11 API clients](https://arubanetworking.hpe.com/techdocs/ClearPass/6.11/Guest/Content/AdministrationTasks1/CreateEditAPIclient.htm)
-- [Active sessions API](https://developer.arubanetworks.com/cppm/reference/activesessionget)
 - [AAP 2.6 built-in Network credential and injected variables](https://docs.redhat.com/en/documentation/red_hat_ansible_automation_platform/2.6/secure-ref_controller_credential_network)
 
 ```sh

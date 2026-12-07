@@ -1,17 +1,23 @@
 ---
 # Run on the AAP/Tower control node, with its DNS resolver and network access.
 # Default: preview. To write, set clearpass_apply=true (and leave Ansible check mode off).
-# clearpass_coa_macs: printer MACs ClearPass reauthorizes after a verified ACL write.
-# clearpass_coa_only=true skips DNS and the ACL and only reauthorizes those MACs.
+#
+# clearpass_printer_ports: printers whose switch session is cleared after a
+# verified ACL write, so the switch downloads the new ACL. The switches are
+# added at run time; the job's inventory only needs localhost.
+#   clearpass_printer_ports:
+#     - {switch: sw0-ln-fl0, interface: Fi6/0/33, mac: dcc2.c976.88a4}
+# clearpass_reauth_only=true skips DNS and the ACL write and only reauthenticates.
 - name: Refresh ClearPass printer-cloud HTTPS rules from DNS
   hosts: localhost
   connection: local
   gather_facts: false
   vars:
     ansible_python_interpreter: "{{ ansible_playbook_python }}"
-    clearpass_coa_mac_list: >-
-      {{ ([clearpass_coa_macs] if clearpass_coa_macs | default([]) is string
-          else clearpass_coa_macs | default([])) | map('string') | list }}
+    clearpass_ports: "{{ clearpass_printer_ports | default([]) }}"
+    clearpass_reauth_only_mode: "{{ clearpass_reauth_only | default(false) | bool }}"
+    clearpass_writing: "{{ (clearpass_apply | default(false) | bool) and not ansible_check_mode }}"
+    clearpass_switch_domain: ad.dpw.com
 
   tasks:
     - name: Require a ClearPass publisher URL
@@ -19,6 +25,26 @@
         that:
           - (clearpass_url | default(lookup('env', 'CLEARPASS_URL'), true)) | length > 0
         fail_msg: Set clearpass_url or inject CLEARPASS_URL through an AAP credential.
+
+    - name: Check the printer port list
+      ansible.builtin.assert:
+        that:
+          - clearpass_ports is sequence and clearpass_ports is not string
+          - item is mapping
+          - item.switch | default('') | string | length > 0
+          - item.interface | default('') | string | length > 0
+          - item.mac | default('') | string | lower | regex_replace('[^0-9a-f]', '') | length == 12
+        fail_msg: Each clearpass_printer_ports entry needs switch, interface and a 12-digit mac.
+        quiet: true
+      loop: "{{ clearpass_ports if clearpass_ports is sequence and clearpass_ports is not string else [clearpass_ports] }}"
+      loop_control:
+        label: "{{ item.switch | default('?') }} {{ item.interface | default('?') }}"
+
+    - name: Require printer ports for a reauthentication-only run
+      ansible.builtin.assert:
+        that: clearpass_ports | length > 0
+        fail_msg: clearpass_reauth_only needs clearpass_printer_ports.
+      when: clearpass_reauth_only_mode
 
     - name: Create job workspace
       ansible.builtin.tempfile:
@@ -36,12 +62,9 @@
                   '--url', clearpass_url | default(lookup('env', 'CLEARPASS_URL'), true),
                   '--profile', clearpass_profile | default('DPW-Wired-Printer-ACL-Combined'),
                   '--backup', clearpass_work.path + '/profile-before.json']
-                 + (['--inspect'] if clearpass_inspect | default(false) | bool else
-                    (['--apply'] if (clearpass_apply | default(false) | bool) and not ansible_check_mode else []))
+                 + (['--inspect'] if clearpass_inspect | default(false) | bool or clearpass_reauth_only_mode else
+                    (['--apply'] if clearpass_writing else []))
                  + (['--force'] if clearpass_force_update | default(false) | bool else [])
-                 + (['--coa-only'] if clearpass_coa_only | default(false) | bool else [])
-                 + (clearpass_coa_mac_list | map('regex_replace', '^', '--coa-mac=') | list)
-                 + (['--coa-profile', clearpass_coa_profile] if clearpass_coa_profile | default('') | length > 0 else [])
                  + (['--ca-file', clearpass_ca_file] if clearpass_ca_file | default('') | length > 0 else [])
                  + (['--insecure'] if clearpass_insecure | default(false) | bool else []) }}
           environment:
@@ -55,68 +78,55 @@
           register: clearpass_result
           check_mode: false
           no_log: true
-          # rc 3: the ACL step succeeded but at least one printer was not reauthorized.
-          changed_when: >-
-            clearpass_result.rc in [0, 3] and ((clearpass_result.stdout | from_json).changed
-            or ((clearpass_result.stdout | from_json).coa | default({})).sent | default(false))
+          changed_when: clearpass_result.rc == 0 and (clearpass_result.stdout | from_json).changed
           failed_when: false
 
-        - name: Show DNS results, ACL diff and printer reauthorization
+        - name: Show DNS results and ACL diff
           ansible.builtin.debug:
             msg: "{{ clearpass_result.stdout | default('{}', true) | from_json }}"
 
         - name: Fail if DNS resolution or ACL update failed
           ansible.builtin.fail:
             msg: "{{ (clearpass_result.stdout | default('{}', true) | from_json).error | default('Script failed; check the execution environment Python runtime.') }}"
-          when: clearpass_result.rc not in [0, 3]
+          when: clearpass_result.rc != 0
 
-        - name: Email the verified London printer ACL update
+        - name: Decide what to do on the printers' switches
           vars:
-            clearpass_update: "{{ clearpass_result.stdout | from_json }}"
-          ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - -c
-              - |
-                import smtplib
-                import sys
-                from email.message import EmailMessage
-                from email.utils import formatdate, make_msgid
+            clearpass_update_result: "{{ clearpass_result.stdout | from_json }}"
+          ansible.builtin.set_fact:
+            clearpass_update: "{{ clearpass_update_result }}"
+            # clear: reset the sessions and check the new ACL. check: read-only look.
+            # none: inspection, or a scheduled run whose ACL did not change.
+            clearpass_switch_action: >-
+              {{ 'none' if clearpass_ports | length == 0
+                 or (clearpass_inspect | default(false) | bool and not clearpass_reauth_only_mode)
+                 else 'clear' if clearpass_writing and (clearpass_reauth_only_mode or clearpass_update_result.changed)
+                 else 'none' if clearpass_writing
+                 else 'check' }}
 
-                message = EmailMessage()
-                message['From'] = 'networking@davispolk.com'
-                message['To'] = ('networking@davispolk.com, andy.coomber@davispolk.com, '
-                                 'trevor.turner@davispolk.com')
-                message['Subject'] = 'ClearPass London printer ACL updated'
-                message['Date'] = formatdate()
-                message['Message-ID'] = make_msgid(domain='davispolk.com')
-                message.set_content(sys.stdin.read())
-
-                with smtplib.SMTP('outlook.dpw.com', 25, timeout=20) as smtp:
-                    smtp.ehlo_or_helo_if_needed()
-                    if smtp.has_extn('starttls'):
-                        smtp.starttls()
-                    refused = smtp.send_message(message)
-                    if refused:
-                        raise SystemExit('SMTP relay refused: ' + ', '.join(refused))
-            stdin: |
-              ClearPass updated and verified the London printer ACL in {{ clearpass_update.profile }}.
-
-              {{ clearpass_update.diff | default('ClearPass verified a forced rewrite with the same ACL rules.', true) }}
-              {% if clearpass_update.coa is defined %}
-
-              Printer reauthorization ({{ clearpass_update.coa.profile }}):
-              {{ clearpass_update.coa.summary }}
-              {% endif %}
-          when: clearpass_update.changed
-          changed_when: false
-
-        - name: Fail if a printer was not reauthorized
+        - name: Fail if the ACL has no printer-cloud addresses to check on the switches
           ansible.builtin.fail:
-            msg: |-
-              {{ ((clearpass_result.stdout | from_json).coa | default({})).summary
-                 | default('ClearPass reauthorization failed.', true) }}
-          when: clearpass_result.rc == 3
+            msg: ClearPass returned no acl_addresses; run with clearpass_inspect=true to see the ACL's format.
+          when:
+            - clearpass_switch_action != 'none'
+            - clearpass_update.acl_addresses | default([]) | length == 0
+
+        - name: Add the printers' switches for this run
+          ansible.builtin.add_host:
+            name: "{{ item }}"
+            groups: clearpass_printer_switches
+            # Inventory names are short hostnames; DNS needs the AD domain.
+            ansible_host: >-
+              {{ (clearpass_switch_addresses | default({}))[item]
+                 | default(hostvars[item].ansible_host if item in hostvars and hostvars[item].ansible_host is defined
+                           else item ~ ('.' ~ clearpass_switch_domain if clearpass_switch_domain and '.' not in item else ''), true) }}
+            ansible_connection: ansible.netcommon.network_cli
+            ansible_network_os: cisco.ios.ios
+            ansible_become: true
+            ansible_become_method: ansible.netcommon.enable
+          loop: "{{ clearpass_ports | map(attribute='switch') | unique | list }}"
+          when: clearpass_switch_action != 'none'
+          changed_when: false
 
       always:
         - name: Check whether an original profile backup was written
@@ -146,3 +156,199 @@
             path: "{{ clearpass_work.path }}"
             state: absent
           check_mode: false
+
+- name: Reauthenticate the printers so their switches download the ACL
+  hosts: clearpass_printer_switches
+  gather_facts: false
+  vars:
+    clearpass_action: "{{ hostvars['localhost'].clearpass_switch_action }}"
+    clearpass_expected: "{{ hostvars['localhost'].clearpass_update.acl_addresses | sort }}"
+    # Regexes stay plain strings here: inside a Jinja literal, '\1' would become a control character.
+    clearpass_authorized_pattern: 'Status:\s+Authori[sz]ed'
+    clearpass_acl_name_pattern: 'ACS ACL:\s*(\S+)'
+    clearpass_acl_host_pattern: 'host\s+(\d+\.\d+\.\d+\.\d+)\s+eq\s+(?:443|https)(?:\s|$)'
+    clearpass_private_pattern: '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)'
+
+  tasks:
+    - name: List this switch's printer ports
+      vars:
+        hex: "{{ item.mac | string | lower | regex_replace('[^0-9a-f]', '') }}"
+      ansible.builtin.set_fact:
+        clearpass_targets: >-
+          {{ clearpass_targets | default([])
+             + [item | combine({'cisco_mac': hex[0:4] ~ '.' ~ hex[4:8] ~ '.' ~ hex[8:12]})] }}
+      loop: "{{ clearpass_printer_ports | selectattr('switch', 'equalto', inventory_hostname) | list }}"
+      loop_control:
+        label: "{{ item.interface }}"
+
+    - name: Read each printer port's session
+      cisco.ios.ios_command:
+        commands: "show access-session interface {{ item.interface }} details"
+      loop: "{{ clearpass_targets }}"
+      loop_control:
+        label: "{{ item.interface }}"
+      register: clearpass_before
+      check_mode: false
+
+    - name: Clear each printer's session so it authenticates again
+      cisco.ios.ios_command:
+        commands:
+          - command: "clear access-session interface {{ item.item.interface }}"
+            prompt: '\[confirm\]'
+            answer: "y"
+      loop: "{{ clearpass_before.results }}"
+      loop_control:
+        label: "{{ item.item.interface }}"
+      # Only a port whose session belongs to the listed printer is ever cleared.
+      when:
+        - clearpass_action == 'clear'
+        - item.stdout[0] | lower is search(item.item.cisco_mac | regex_escape)
+
+    - name: Wait for each cleared port to authenticate again
+      cisco.ios.ios_command:
+        commands: "show access-session interface {{ item.item.interface }} details"
+      loop: "{{ clearpass_before.results }}"
+      loop_control:
+        label: "{{ item.item.interface }}"
+      register: clearpass_after
+      until:
+        - clearpass_after.stdout[0] | lower is search(item.item.cisco_mac | regex_escape)
+        - clearpass_after.stdout[0] is search(clearpass_authorized_pattern)
+      retries: "{{ clearpass_reauth_retries | default(24) }}"
+      delay: "{{ clearpass_reauth_delay | default(5) }}"
+      when:
+        - clearpass_action == 'clear'
+        - item.stdout[0] | lower is search(item.item.cisco_mac | regex_escape)
+      # A port that never comes back is reported below; keep checking the others.
+      ignore_errors: true
+
+    - name: Note the session output to check on each port
+      ansible.builtin.set_fact:
+        clearpass_sessions: >-
+          {{ clearpass_sessions | default([]) + [{
+               'port': item.0.item,
+               'before': item.0.stdout[0] | default(''),
+               'cleared': item.1 is not skipped,
+               'after': (item.1.stdout | default([''])) [0] if item.1 is not skipped else item.0.stdout[0] | default('')}] }}
+      loop: "{{ clearpass_before.results | zip(clearpass_after.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item.interface }}"
+
+    - name: Read the downloadable ACL each port uses
+      cisco.ios.ios_command:
+        commands: "show ip access-lists {{ item }}"
+      loop: >-
+        {{ clearpass_sessions | map(attribute='after') | map('regex_findall', clearpass_acl_name_pattern)
+           | select | map('first') | unique | list }}
+      register: clearpass_dacls
+      check_mode: false
+      ignore_errors: true
+
+    - name: Check each port's session and ACL
+      vars:
+        mac: "{{ item.port.cisco_mac }}"
+        acl_name: "{{ item.after | regex_findall(clearpass_acl_name_pattern) | first | default('') }}"
+        acl_text: >-
+          {{ (clearpass_dacls.results | selectattr('item', 'equalto', acl_name)
+              | map(attribute='stdout', default=['']) | first | default(['']))[0] }}
+        acl_hosts: >-
+          {{ acl_text | regex_findall(clearpass_acl_host_pattern)
+             | reject('match', clearpass_private_pattern) | unique | sort }}
+        mac_on_port: "{{ item.before | lower is search(mac | regex_escape) }}"
+        authorized: "{{ item.after | lower is search(mac | regex_escape) and item.after is search(clearpass_authorized_pattern) }}"
+        acl_current: "{{ acl_name | length > 0 and acl_hosts == clearpass_expected }}"
+        problem: >-
+          {{ 'the session on this port is not ' ~ mac if not mac_on_port
+             else 'did not authenticate again within the wait' if item.cleared and not authorized
+             else 'no downloadable ACL on the session' if acl_name | length == 0
+             else 'its downloaded ACL differs from ClearPass (missing: '
+                  ~ (clearpass_expected | difference(acl_hosts) | sort | join(', ') or 'none')
+                  ~ '; unexpected: ' ~ (acl_hosts | difference(clearpass_expected) | sort | join(', ') or 'none') ~ ')'
+                  if not acl_current
+             else '' }}
+      ansible.builtin.set_fact:
+        clearpass_port_results: >-
+          {{ clearpass_port_results | default([]) + [{
+               'switch': inventory_hostname, 'interface': item.port.interface, 'mac': mac,
+               'cleared': item.cleared, 'authorized': authorized, 'acl': acl_name,
+               'acl_current': acl_current, 'problem': problem,
+               'ok': mac_on_port and (problem == '' if clearpass_action == 'clear' else true)}] }}
+      loop: "{{ clearpass_sessions | default([]) }}"
+      loop_control:
+        label: "{{ item.port.interface }}"
+
+- name: Report the ACL update and printer reauthentication
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+  tasks:
+    - name: Collect each printer port's result
+      ansible.builtin.set_fact:
+        clearpass_report: >-
+          {{ clearpass_report | default([]) + (hostvars[item].clearpass_port_results
+             if item in hostvars and hostvars[item].clearpass_port_results is defined else
+             [{'switch': item, 'interface': '-', 'mac': '-', 'acl': '', 'ok': false,
+               'problem': 'no result from this switch: unreachable, login failed or a task error (see above)'}]) }}
+      loop: "{{ clearpass_printer_ports | default([]) | map(attribute='switch') | unique | list }}"
+      when: clearpass_switch_action != 'none'
+
+    - name: Summarize the printer reauthentication
+      ansible.builtin.set_fact:
+        clearpass_report_text: |-
+          {% for r in clearpass_report | default([]) %}
+          {{ r.switch }} {{ r.interface }} {{ r.mac }}: {{ 'OK' if not r.problem else ('NOTE: ' if r.ok else 'FAILED: ') ~ r.problem }}{{ (' [' ~ r.acl ~ ']') if r.acl else '' }}
+          {% endfor %}
+
+    - name: Show the printer reauthentication results
+      ansible.builtin.debug:
+        msg: "{{ clearpass_report_text.splitlines() }}"
+      when: clearpass_switch_action != 'none'
+
+    - name: Email the verified London printer ACL update
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import smtplib
+            import sys
+            from email.message import EmailMessage
+            from email.utils import formatdate, make_msgid
+
+            message = EmailMessage()
+            message['From'] = 'networking@davispolk.com'
+            message['To'] = ('networking@davispolk.com, andy.coomber@davispolk.com, '
+                             'trevor.turner@davispolk.com')
+            message['Subject'] = 'ClearPass London printer ACL updated'
+            message['Date'] = formatdate()
+            message['Message-ID'] = make_msgid(domain='davispolk.com')
+            message.set_content(sys.stdin.read())
+
+            with smtplib.SMTP('outlook.dpw.com', 25, timeout=20) as smtp:
+                smtp.ehlo_or_helo_if_needed()
+                if smtp.has_extn('starttls'):
+                    smtp.starttls()
+                refused = smtp.send_message(message)
+                if refused:
+                    raise SystemExit('SMTP relay refused: ' + ', '.join(refused))
+        stdin: |
+          ClearPass updated and verified the London printer ACL in {{ clearpass_update.profile }}.
+
+          {{ clearpass_update.diff | default('ClearPass verified a forced rewrite with the same ACL rules.', true) }}
+          {% if clearpass_switch_action == 'clear' %}
+
+          Printer reauthentication:
+          {{ clearpass_report_text }}
+          {% endif %}
+      when: clearpass_update.changed
+      changed_when: false
+
+    - name: Fail if a printer is not on the new ACL
+      ansible.builtin.fail:
+        msg: "{{ clearpass_report_text }}"
+      when:
+        - clearpass_switch_action != 'none'
+        - clearpass_report | default([]) | rejectattr('ok') | list | length > 0
