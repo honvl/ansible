@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import clearpass_acl_dns as acl
@@ -39,6 +40,10 @@ def profile():
                 {"type": "Radius:Cisco", "name": "Cisco-AVPair", "value": "other=value"}]}
 
 
+PRINTER = "00:1b:a9:12:34:56"
+PRINTER_HEX = "001ba9123456"
+
+
 class FakeClient:
     def __init__(self):
         self.value = profile()
@@ -46,6 +51,13 @@ class FakeClient:
         self.before_patch = None
         self.bad_readback = False
         self.render_html = False
+        self.coa_profiles = {acl.COA_PROFILE: {"id": 7, "name": acl.COA_PROFILE, "type": "RADIUS_CoA"}}
+        # Stored session MAC format and the CoA responses are not documented: tests vary them.
+        self.sessions = {PRINTER_HEX: [{"id": 1, "mac_address": "001BA9123456", "state": "active",
+                                        "nas_name": "lon-sw-01", "nasipaddress": "10.20.0.11",
+                                        "nasportid": "GigabitEthernet1/0/7"}]}
+        self.coa_responses = []
+        self.ignore_session_filter = False
 
     def response(self):
         value = copy.deepcopy(self.value)
@@ -54,11 +66,32 @@ class FakeClient:
         return value
 
     def profile(self, name):
-        assert name == self.value["name"]
+        if name in self.coa_profiles:
+            return copy.deepcopy(self.coa_profiles[name])
+        if name != self.value["name"]:
+            raise acl.UpdateError("ClearPass GET profile failed: HTTP 404")
         return self.response()
+
+    def coa_calls(self):
+        return [call for call in self.calls if "/session-action/" in call[1]]
 
     def request(self, method, path, body=None):
         self.calls.append((method, path, copy.deepcopy(body)))
+        if path.startswith("/api/session?"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            wanted = json.loads(query["filter"][0])
+            assert wanted["state"] == "active"
+            if self.ignore_session_filter:
+                items = [s for values in self.sessions.values() for s in values] + [
+                    {"id": 99, "mac_address": "aabbccddeeff", "state": "active"}]
+            else:
+                items = [s for values in self.sessions.values() for s in values
+                         if s["mac_address"] in wanted["mac_address"]["$in"]]
+            return {"_embedded": {"items": copy.deepcopy(items)}}
+        if "/session-action/" in path:
+            if self.coa_responses:
+                return self.coa_responses.pop(0)
+            return {"action_id": "a1", "status": "complete", "count": 1, "count_success": 1, "count_failed": 0}
         if method == "PATCH":
             if self.before_patch:
                 self.before_patch()
@@ -417,6 +450,154 @@ class UpdateTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(acl.main(["--url", "https://clearpass.example.com"]), 1)
             self.assertIn("error", json.loads(output.getvalue()))
+
+
+class ReauthorizeTests(unittest.TestCase):
+    def setUp(self):
+        self.client = FakeClient()
+        self.resolver = patch.object(acl, "resolve_ipv4", side_effect=lambda host: ANSWERS[host])
+        self.resolver.start()
+        self.addCleanup(self.resolver.stop)
+        sleeper = patch.object(acl.time, "sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.backup = Path(self.work.name) / "before.json"
+
+    def run_main(self, *args):
+        with patch.object(acl, "ClearPass", return_value=self.client):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                code = acl.main(["--url", "https://clearpass.example.com"] + list(args))
+        return code, json.loads(output.getvalue())
+
+    def test_mac_formats_normalize_and_deduplicate(self):
+        self.assertEqual(acl.normalize_macs(["00:1B:A9:12:34:56", "001b.a912.3456, 00-1b-a9-12-34-57"]),
+                         [PRINTER_HEX, "001ba9123457"])
+        for bad in ("00:1b:a9:12:34", "zz1ba9123456", "00:1b:a9:12:34:56:78"):
+            with self.subTest(bad=bad), self.assertRaises(acl.UpdateError):
+                acl.normalize_mac(bad)
+
+    def test_invalid_mac_fails_before_any_clearpass_call(self):
+        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", "not-a-mac")
+        self.assertEqual(code, 1)
+        self.assertIn("Invalid printer MAC", result["error"])
+        self.assertEqual(self.client.calls, [])
+
+    def test_verified_write_reauthorizes_using_the_stored_mac(self):
+        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
+        self.assertEqual(code, 0)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["coa"]["counts"], {"reauthorized": 1})
+        methods = [c[0] for c in self.client.calls]
+        self.assertLess(methods.index("PATCH"), [i for i, c in enumerate(self.client.calls) if "session" in c[1]][0])
+        (method, path, body), = self.client.coa_calls()
+        self.assertEqual((method, body), ("POST", {"enforcement_profile": [acl.COA_PROFILE]}))
+        self.assertEqual(path, "/api/session-action/coa/mac/001BA9123456?async=false")
+        self.assertIn("lon-sw-01 GigabitEthernet1/0/7", result["coa"]["summary"])
+
+    def test_preview_looks_up_sessions_but_never_sends_coa_or_writes(self):
+        code, result = self.run_main("--coa-mac", PRINTER)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["coa"]["counts"], {"would_reauthorize": 1})
+        self.assertFalse(result["coa"]["sent"])
+        self.assertEqual(self.client.coa_calls(), [])
+        self.assertNotIn("PATCH", [c[0] for c in self.client.calls])
+
+    def test_unchanged_scheduled_run_makes_no_session_or_coa_calls(self):
+        self.client.value["attributes"][1]["value"] = acl.rewrite_acl(CURRENT, ANSWERS)
+        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
+        self.assertEqual(code, 0)
+        self.assertFalse(result["changed"])
+        self.assertNotIn("coa", result)
+        self.assertEqual(self.client.calls, [])
+
+    def test_missing_coa_profile_refuses_before_writing(self):
+        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER,
+                                     "--coa-profile", "Cisco - Reauthenticate-Session")
+        self.assertEqual(code, 1)
+        self.assertIn("404", result["error"])
+        self.assertEqual(self.client.calls, [])
+        self.assertFalse(self.backup.exists())
+
+    def test_offline_printer_is_skipped_and_others_reauthorized(self):
+        code, result = self.run_main("--apply", "--backup", str(self.backup),
+                                     "--coa-mac", PRINTER + ",00:1b:a9:12:34:57")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["coa"]["counts"], {"reauthorized": 1, "no_active_session": 1})
+        self.assertEqual(len(self.client.coa_calls()), 1)
+
+    def test_no_listed_printer_online_reports_failure_after_verified_write(self):
+        self.client.sessions = {}
+        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
+        self.assertEqual(code, acl.EXIT_COA_FAILED)
+        self.assertTrue(result["changed"])
+        self.assertTrue(result["verified"])
+        self.assertIn("No listed MAC", result["coa"]["error"])
+
+    def test_failed_or_unfinished_coa_exits_3_with_acl_still_reported(self):
+        for response in ({"action_id": "a1", "status": "complete", "count": 1, "count_success": 0, "count_failed": 1,
+                          "_embedded": {"items": [{"session_id": 1, "success": False, "message": "NAS timeout"}]}},
+                         {"action_id": "a1", "status": "failed"}, {}):
+            with self.subTest(response=response):
+                self.setUp()
+                self.client.coa_responses = [response]
+                code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
+                self.assertEqual(code, acl.EXIT_COA_FAILED)
+                self.assertTrue(result["changed"])
+                self.assertEqual(result["coa"]["counts"], {"failed": 1})
+
+    def test_http_error_during_coa_is_reported_not_raised(self):
+        def broken(method, path, body=None):
+            if "/session-action/" in path:
+                raise acl.UpdateError("ClearPass POST failed: HTTP 422")
+            return original(method, path, body)
+        original = self.client.request
+        self.client.request = broken
+        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
+        self.assertEqual(code, acl.EXIT_COA_FAILED)
+        self.assertTrue(result["verified"])
+        self.assertIn("HTTP 422", result["coa"]["summary"])
+
+    def test_pending_coa_is_polled_until_complete(self):
+        self.client.coa_responses = [{"action_id": "a 1", "status": "pending"}, {"action_id": "a 1", "status": "running"},
+                                     {"action_id": "a 1", "status": "complete", "count_success": 1, "count_failed": 0}]
+        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
+        self.assertEqual(code, 0)
+        self.assertEqual([c[1] for c in self.client.coa_calls()][1:], ["/api/session-action/a%201"] * 2)
+
+    def test_coa_poll_gives_up_and_reports_failure(self):
+        self.client.coa_responses = [{"action_id": "a1", "status": "running"}] * (acl.COA_POLL_LIMIT + 1)
+        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
+        self.assertEqual(code, acl.EXIT_COA_FAILED)
+        self.assertEqual(result["coa"]["results"][0]["coa"][0]["status"], "running")
+
+    def test_ignored_session_filter_refuses_to_send_coa(self):
+        self.client.ignore_session_filter = True
+        code, result = self.run_main("--apply", "--backup", str(self.backup), "--coa-mac", PRINTER)
+        self.assertEqual(code, acl.EXIT_COA_FAILED)
+        self.assertIn("did not apply the session filter", result["coa"]["summary"])
+        self.assertEqual(self.client.coa_calls(), [])
+
+    def test_coa_only_skips_dns_and_acl(self):
+        with patch.object(acl, "resolve_ipv4") as resolve:
+            code, preview = self.run_main("--coa-only", "--coa-mac", PRINTER)
+            self.assertEqual(code, 0)
+            self.assertEqual(preview["coa"]["counts"], {"would_reauthorize": 1})
+            self.assertEqual(self.client.coa_calls(), [])
+            code, result = self.run_main("--coa-only", "--apply", "--coa-mac", PRINTER)
+            resolve.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertFalse(result["changed"])
+        self.assertTrue(result["coa"]["sent"])
+        self.assertEqual(result["coa"]["counts"], {"reauthorized": 1})
+        self.assertNotIn("PATCH", [c[0] for c in self.client.calls])
+        self.assertNotIn(acl.PROFILE, json.dumps(self.client.calls))
+
+    def test_coa_only_requires_macs(self):
+        code, result = self.run_main("--coa-only", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("--coa-mac", result["error"])
 
 
 if __name__ == "__main__":

@@ -73,6 +73,7 @@ when the only change is the outgoing separator format.
 In ClearPass Guest, open **Administration > API Services > API Clients** and
 create an enabled **ClearPass REST API** client with **Client credentials** grant.
 Its operator profile needs permission to read and update enforcement profiles.
+With `clearpass_coa_macs` it also needs active-session read and CoA permissions.
 Use the writable **publisher's HTTPS origin**.
 
 For AAP 2.6, use the built-in **Network** credential described below; no custom
@@ -172,16 +173,87 @@ backup file. The script's JSON output contains the resolved addresses and ACL di
 After an applied write passes ClearPass read-back verification, the playbook
 emails `networking@davispolk.com`, `andy.coomber@davispolk.com`, and
 `trevor.turner@davispolk.com` with the ACL diff. This includes verified forced
-rewrites, which can have an empty rule diff.
+rewrites, which can have an empty rule diff. With `clearpass_coa_macs`, the
+email also lists each printer's reauthorization result.
 Preview, check mode, inspection, unchanged scheduled runs, and failed or
 unverified updates skip mail. The sender is `networking@davispolk.com`, using the
 same `outlook.dpw.com:25` relay as `iosfreeinterfaces.yml`. The EE needs SMTP
 access to that relay. A mail error fails the job after the ACL has been written
 and verified, and the original profile is still retained in the job artifacts.
 
-This job updates the ClearPass profile; it does not trigger CoA or bounce printer
-sessions. Validate the switch's dACL caching and reauthentication behavior before
-relying on immediate changes for existing sessions.
+## Reauthorizing printers after an ACL change
+
+A changed dACL reaches a printer's switch port only when the session
+reauthenticates. List the printers in the job's Extra Variables, and after every
+verified ACL write ClearPass sends each printer's session a RADIUS CoA:
+
+```yaml
+clearpass_coa_macs:
+  - 00:1b:a9:12:34:56
+  - 001b.a912.3457      # any common format; a comma-separated string also works
+# clearpass_coa_profile: "[Cisco - Reauthenticate-Session]"   # the default
+```
+
+For each MAC the script looks up its active ClearPass session (`GET /api/session`,
+filtered on that MAC and `state: active`). It then sends
+`POST /api/session-action/coa/mac/<MAC as ClearPass stores it>?async=false` with the
+CoA enforcement profile, and polls the action until it completes. Reauthenticate
+keeps the port up, so printers do not lose link. The switch and port come from
+ClearPass's session record; no switch list is needed.
+
+- **Only after a change.** Scheduled runs with an unchanged ACL make no session
+  lookups and send nothing. A forced rewrite counts as a change.
+- **Preview** (`clearpass_apply: false` or check mode) looks up the sessions and
+  shows, per MAC, the switch (`nas_name`/`nasipaddress`) and port it would
+  reauthorize. Nothing is sent.
+- **Before writing**, the script confirms the CoA enforcement profile exists. If it
+  does not, the job fails without changing the ACL.
+- **Offline printers** are reported as `no_active_session` and skipped. If none of
+  the listed MACs has an active session, that counts as a failure: it usually means
+  a wrong MAC list or a MAC format ClearPass does not match.
+- **Failures** (CoA rejected, not finished after 60 s, API errors) do not stop the
+  other printers. The script exits 3: the ACL was written and verified, but a
+  reauthorization failed. The playbook still sends the email, with the per-printer
+  result, and then fails the job.
+- **Safety:** if ClearPass returns a session whose MAC is not the one requested
+  (for example because it ignored the filter), the script refuses to send CoA for
+  that MAC.
+
+To reauthorize without touching DNS or the ACL, for a pilot on one printer or to
+retry printers that failed earlier, run:
+
+```yaml
+clearpass_coa_only: true
+clearpass_apply: true          # false previews the sessions only
+clearpass_coa_macs: [00:1b:a9:12:34:56]
+```
+
+This sends no email. Standalone: `--coa-mac MAC` (repeatable), `--coa-profile NAME`
+and `--coa-only`.
+
+### Prerequisites and things to confirm on the live system
+
+- **Switch:** `aaa server radius dynamic-author` with a `client <ClearPass IP>
+  server-key ...` entry for every ClearPass server that can send CoA. Cisco listens
+  on UDP 1700 by default and ClearPass sends to 3799 by default; make them match.
+  UDP must be open from ClearPass to the switches.
+- **ClearPass:** in each switch's Network Device entry, enable RADIUS CoA with the
+  same port.
+- **API client:** its operator profile must allow active-session reads and session
+  actions (CoA) as well as enforcement profiles.
+  `GET /api/tokenprivileges/privileges` lists what the token has.
+- **Built-in profile name:** the default `[Cisco - Reauthenticate-Session]` is the
+  built-in name as expected in ClearPass, including brackets. The preview fails
+  clearly if it differs; set `clearpass_coa_profile` to the exact name.
+- **API details:** these endpoints were taken from the ClearPass 6.14 API reference,
+  which does not document the stored MAC format, whether `enforcement_profile`
+  takes names or IDs, or the no-session response. Run a preview first, then a
+  `clearpass_coa_only` pilot on one printer.
+- **dACL caching:** the switch caches downloadable ACLs by name. Confirm the new
+  rules arrive: before and after a pilot, compare
+  `show access-session interface <port> details` (ACL name) and
+  `show ip access-lists` on the printer's port. If the name does not change when
+  the content changes, a reauthentication will not fetch the new rules.
 
 ## Inspecting an ACL formatting mismatch
 
@@ -210,6 +282,9 @@ or set it to `false` to return to normal preview/apply behavior.
 - [Get an enforcement profile by name](https://developer.arubanetworks.com/cppm/reference/enforcementprofilenamebynameget)
 - [PATCH an enforcement profile](https://developer.arubanetworks.com/cppm/reference/enforcementprofilebyenforcement_profile_idpatch)
 - [ClearPass 6.11 API clients](https://arubanetworking.hpe.com/techdocs/ClearPass/6.11/Guest/Content/AdministrationTasks1/CreateEditAPIclient.htm)
+- [Active sessions API](https://developer.arubanetworks.com/cppm/reference/activesessionget)
+- [CoA by MAC](https://developer.arubanetworks.com/cppm/reference/sessionactioncoamacbymac_addresspost)
+  and [action status](https://developer.arubanetworks.com/cppm/reference/sessionactionbyaction_idget)
 - [AAP 2.6 built-in Network credential and injected variables](https://docs.redhat.com/en/documentation/red_hat_ansible_automation_platform/2.6/secure-ref_controller_credential_network)
 
 ```sh
