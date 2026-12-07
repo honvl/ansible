@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
 import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -579,6 +580,41 @@ class ReauthorizeTests(unittest.TestCase):
         code, result = self.run_main("--coa-only", "--apply")
         self.assertEqual(code, 1)
         self.assertIn("--coa-mac", result["error"])
+
+
+class HttpErrorTests(unittest.TestCase):
+    def client(self, status, body):
+        with patch.dict(os.environ, {"CLEARPASS_ACCESS_TOKEN": "token"}):
+            client = acl.ClearPass("https://clearpass.example.com")
+
+        class Opener:
+            def open(self, request, timeout):
+                raise urllib.error.HTTPError(request.full_url, status, "error", {}, io.BytesIO(body))
+
+        client.opener = Opener()
+        return client
+
+    def test_session_errors_include_clearpass_explanation(self):
+        body = json.dumps({"type": "x", "title": "Bad Request", "status": 400,
+                           "detail": "Invalid session"}).encode()
+        with self.assertRaises(acl.UpdateError) as caught:
+            self.client(400, body).request("POST", "/api/session/0000dc70%7Cdcc2c97688a4/reauthorize", {})
+        self.assertEqual(str(caught.exception), "ClearPass POST /api/session/0000dc70%7Cdcc2c97688a4/reauthorize"
+                         " failed: HTTP 400 (Bad Request - Invalid session)")
+
+    def test_validation_messages_and_non_json_bodies(self):
+        body = json.dumps({"validation_messages": {"reauthorize_profile": "Not found"}}).encode()
+        with self.assertRaisesRegex(acl.UpdateError, "reauthorize_profile.*Not found"):
+            self.client(422, body).request("POST", "/api/session/1/reauthorize", {})
+        with self.assertRaisesRegex(acl.UpdateError, r"HTTP 400$"):
+            self.client(400, b"<html>oops</html>").request("POST", "/api/session/1/reauthorize", {})
+
+    def test_profile_and_token_errors_never_include_the_body(self):
+        body = json.dumps({"title": "Bad Request", "detail": "secret-attribute-value"}).encode()
+        for path in ("/api/enforcement-profile/123", "/api/oauth"):
+            with self.subTest(path=path), self.assertRaises(acl.UpdateError) as caught:
+                self.client(400, body).request("PATCH", path, {})
+            self.assertNotIn("secret-attribute-value", str(caught.exception))
 
 
 if __name__ == "__main__":

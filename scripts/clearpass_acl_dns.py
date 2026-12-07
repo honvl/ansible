@@ -52,6 +52,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise UpdateError("ClearPass redirected the request; use its direct HTTPS URL")
 
 
+def error_detail(exc):
+    """ClearPass's problem+json title/detail/validation_messages, if any, as one short line."""
+    try:
+        body = json.loads(exc.read(4096) or b"{}")
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    parts = [str(body[key]) for key in ("title", "detail") if body.get(key)]
+    if body.get("validation_messages"):
+        parts.append(json.dumps(body["validation_messages"], sort_keys=True))
+    text = " - ".join(parts).replace("\n", " ")
+    return " ({})".format(text[:500]) if text else ""
+
+
 class ClearPass:
     def __init__(self, url, ca_file=None, insecure=False, timeout=30):
         parsed = urllib.parse.urlsplit(url)
@@ -95,8 +110,12 @@ class ClearPass:
                 raw = response.read()
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
-            # Do not print response bodies: they may echo credentials or attributes.
-            raise UpdateError("ClearPass {} {} failed: HTTP {}".format(method, path, exc.code)) from exc
+            message = "ClearPass {} {} failed: HTTP {}".format(method, path, exc.code)
+            # Token and profile errors may echo credentials or attributes: show
+            # ClearPass's explanation only for session lookups and reauthorizations.
+            if path.startswith("/api/session"):
+                message += error_detail(exc)
+            raise UpdateError(message) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise UpdateError("ClearPass {} request failed: {}".format(method, exc)) from exc
 
